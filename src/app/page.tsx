@@ -107,27 +107,35 @@ function crc32(bytes: Uint8Array): number {
   return (crc ^ 0xffffffff) >>> 0;
 }
 
+function toArrayBufferUint8(source: Uint8Array): Uint8Array<ArrayBuffer> {
+  const ab = new ArrayBuffer(source.byteLength);
+  const view = new Uint8Array(ab);
+  view.set(source);
+  return view;
+}
+
 function createZipBlob(entries: ZipEntryInput[]): Blob {
   const encoder = new TextEncoder();
   const parts: BlobPart[] = [];
-  const centralParts: Uint8Array[] = [];
+  const centralParts: Uint8Array<ArrayBuffer>[] = [];
   let offset = 0;
 
   for (const entry of entries) {
     const normalizedPath = entry.path.replace(/^\/+/, '');
     const nameBytes = encoder.encode(normalizedPath);
-    const dataBytes =
+    const rawData =
       typeof entry.data === 'string'
         ? encoder.encode(entry.data)
         : new Uint8Array(entry.data);
+    const dataBytes = toArrayBufferUint8(rawData);
 
     const dataLen = dataBytes.length >>> 0;
     const nameLen = nameBytes.length >>> 0;
     const checksum = crc32(dataBytes) >>> 0;
 
     // Local file header (30 bytes + name)
-    const localHeader = new Uint8Array(30 + nameLen);
-    const lv = new DataView(localHeader.buffer, localHeader.byteOffset, localHeader.byteLength);
+    const localHeader = toArrayBufferUint8(new Uint8Array(30 + nameLen));
+    const lv = new DataView(localHeader.buffer);
     lv.setUint32(0, 0x04034b50, true);
     lv.setUint16(4, 20, true);
     lv.setUint16(6, 0x0800, true); // UTF-8
@@ -144,8 +152,8 @@ function createZipBlob(entries: ZipEntryInput[]): Blob {
     parts.push(localHeader, dataBytes);
 
     // Central directory header (46 bytes + name)
-    const centralHeader = new Uint8Array(46 + nameLen);
-    const cv = new DataView(centralHeader.buffer, centralHeader.byteOffset, centralHeader.byteLength);
+    const centralHeader = toArrayBufferUint8(new Uint8Array(46 + nameLen));
+    const cv = new DataView(centralHeader.buffer);
     cv.setUint32(0, 0x02014b50, true);
     cv.setUint16(4, 20, true);
     cv.setUint16(6, 20, true);
@@ -170,8 +178,8 @@ function createZipBlob(entries: ZipEntryInput[]): Blob {
   }
 
   const centralSize = centralParts.reduce((acc, p) => acc + p.length, 0) >>> 0;
-  const eocd = new Uint8Array(22);
-  const ev = new DataView(eocd.buffer, eocd.byteOffset, eocd.byteLength);
+  const eocd = toArrayBufferUint8(new Uint8Array(22));
+  const ev = new DataView(eocd.buffer);
   ev.setUint32(0, 0x06054b50, true);
   ev.setUint16(4, 0, true);
   ev.setUint16(6, 0, true);
