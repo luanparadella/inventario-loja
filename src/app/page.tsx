@@ -77,6 +77,7 @@ const SESSION_ID = 'sessao-ativa-loja';
 const CHUNK_SIZE = 75;
 const BATCH_LIMIT = 3;
 const MAX_BATCH_SCAN_QTY = 5000;
+const TARGET_CODE_LENGTH = 13;
 
 function normalizeHeader(h: string) {
   return String(h || '')
@@ -90,6 +91,18 @@ function normalizeCode(val: string) {
   const cleaned = String(val || '').trim();
   const withoutZeros = cleaned.replace(/^0+/, '');
   return withoutZeros || (cleaned ? '0' : '');
+}
+
+function standardizeTo13Digits(rawCode: string, matchedProduct?: ExpectedProduct) {
+  const cleaned = String(rawCode || '').trim();
+  const erpCandidate =
+    matchedProduct?.codigoInterno?.trim() || matchedProduct?.ean?.trim() || '';
+
+  if (erpCandidate.length === TARGET_CODE_LENGTH && /^\d+$/.test(erpCandidate)) {
+    return erpCandidate;
+  }
+
+  return cleaned.padStart(TARGET_CODE_LENGTH, '0');
 }
 
 function parseNumberBR(val: unknown): number {
@@ -493,11 +506,13 @@ export default function InventoryPage() {
     }
 
     const normalizedCode = normalizeCode(code);
-    const existsInErp = expectedList.some(
+    const matchedProduct = expectedList.find(
       (p) =>
         normalizeCode(p.ean) === normalizedCode ||
         normalizeCode(p.codigoInterno) === normalizedCode
     );
+    const existsInErp = Boolean(matchedProduct);
+    const standardizedCode = standardizeTo13Digits(code, matchedProduct);
 
     const baseTimeMs = Date.now();
     const nicheLabel = (currentNiche || 'Geral').trim();
@@ -508,7 +523,7 @@ export default function InventoryPage() {
       if (parsedQty === 1) {
         await addDoc(collection(db, 'inventory_scans'), {
           sessionId: SESSION_ID,
-          ean: code,
+          ean: standardizedCode,
           scannedBy: actor,
           nicheName: nicheLabel,
           createdAtMs: baseTimeMs,
@@ -522,7 +537,7 @@ export default function InventoryPage() {
             const refDoc = doc(collection(db, 'inventory_scans'));
             batch.set(refDoc, {
               sessionId: SESSION_ID,
-              ean: code,
+              ean: standardizedCode,
               scannedBy: actor,
               nicheName: nicheLabel,
               createdAtMs: baseTimeMs + j,
@@ -537,15 +552,17 @@ export default function InventoryPage() {
       playTone('ok');
 
       const qtdLabel = parsedQty > 1 ? `${parsedQty}x ` : '';
+      const paddedNote =
+        standardizedCode !== code ? ` (padronizado: ${standardizedCode})` : '';
       setAlertMsg(
         existsInErp
           ? {
               type: 'success',
-              text: `Bipado ${qtdLabel}código ${code} (ref. ${normalizedCode}) em ${nicheLabel}.`,
+              text: `Bipado ${qtdLabel}código ${code}${paddedNote} em ${nicheLabel}.`,
             }
           : {
               type: 'warning',
-              text: `${qtdLabel}código válido (${code} / ref. ${normalizedCode}) bipado, mas NÃO consta na planilha do ERP.`,
+              text: `${qtdLabel}código válido (${code}${paddedNote}) bipado, mas NÃO consta na planilha do ERP.`,
             }
       );
     } catch (err: unknown) {
@@ -701,7 +718,6 @@ export default function InventoryPage() {
   const progressPct =
     totalExpectedQty > 0 ? Math.min(100, (totalScannedQty / totalExpectedQty) * 100) : 0;
 
-  // Lista única de operadores/duplas que já biparam ou concluíram nichos
   const allOperators = useMemo(() => {
     const set = new Set<string>();
     scans.forEach((s) => {
@@ -713,7 +729,6 @@ export default function InventoryPage() {
     return Array.from(set).sort((a, b) => a.localeCompare(b, 'pt-BR'));
   }, [scans, completedNiches]);
 
-  // Bipes filtrados pelo operador selecionado (para o relatório)
   const scansForReport = useMemo(() => {
     if (selectedOperator === 'TODOS') return scans;
     return scans.filter((s) => s.scannedBy.trim() === selectedOperator);
@@ -788,7 +803,8 @@ export default function InventoryPage() {
       );
       if (!alreadyMatched) {
         const originalSample =
-          scansForReport.find((s) => normalizeCode(s.ean) === normCode)?.ean || normCode;
+          scansForReport.find((s) => normalizeCode(s.ean) === normCode)?.ean ||
+          normCode.padStart(TARGET_CODE_LENGTH, '0');
         map.set(`unlisted_${normCode}`, {
           key: `unlisted_${normCode}`,
           ean: originalSample,
@@ -863,14 +879,12 @@ export default function InventoryPage() {
     return completedNiches.filter((n) => n.completedBy.trim() === selectedOperator);
   }, [completedNiches, selectedOperator]);
 
-  // Códigos bipados no nicho selecionado para inspeção detalhada
   const selectedNicheScans = useMemo(() => {
     if (!selectedNicheDetail) return [];
     const target = selectedNicheDetail.trim();
     return scans.filter((s) => (s.nicheName || 'Geral').trim() === target);
   }, [scans, selectedNicheDetail]);
 
-  // Rastreador de código por nicho/operador
   const tracedScans = useMemo(() => {
     const q = traceCodeInput.trim();
     if (!q) return [];
@@ -1105,7 +1119,7 @@ export default function InventoryPage() {
                   <div className="flex items-end gap-2">
                     <div className="flex-1 space-y-1.5">
                       <label className="block text-sm font-medium text-slate-300">
-                        Bipar ou digitar código EAN-13 / Código Interno
+                        Bipar ou digitar código (completa com zeros até 13 dígitos)
                       </label>
                       <div className="relative">
                         <Barcode className="w-5 h-5 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
@@ -1703,7 +1717,6 @@ export default function InventoryPage() {
                 </table>
               </div>
 
-              {/* Painel de detalhes dos códigos bipados no nicho selecionado */}
               {selectedNicheDetail && (
                 <div className="mt-4 bg-slate-950 border border-sky-800/60 rounded-xl p-5 space-y-4">
                   <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 border-b border-slate-800 pb-3">
