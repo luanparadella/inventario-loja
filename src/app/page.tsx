@@ -31,6 +31,7 @@ import {
   ChevronLeft,
   ChevronRight,
   ClipboardCheck,
+  MapPin,
 } from 'lucide-react';
 import { db } from '@/lib/firebase';
 
@@ -154,12 +155,16 @@ export default function InventoryPage() {
   // Filtros e paginação do relatório
   const [brandSearch, setBrandSearch] = useState('');
   const [selectedBrand, setSelectedBrand] = useState('TODAS');
+  const [selectedOperator, setSelectedOperator] = useState('TODOS');
   const [itemSearch, setItemSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<
     'all' | 'diff' | 'missing' | 'surplus' | 'ok'
   >('all');
   const [currentPage, setCurrentPage] = useState(1);
   const [pageSize, setPageSize] = useState(50);
+
+  // Rastreador de código por nicho
+  const [traceCodeInput, setTraceCodeInput] = useState('');
 
   const scanInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -280,7 +285,7 @@ export default function InventoryPage() {
 
   useEffect(() => {
     setCurrentPage(1);
-  }, [brandSearch, selectedBrand, itemSearch, statusFilter, pageSize]);
+  }, [brandSearch, selectedBrand, selectedOperator, itemSearch, statusFilter, pageSize]);
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -687,15 +692,33 @@ export default function InventoryPage() {
   const progressPct =
     totalExpectedQty > 0 ? Math.min(100, (totalScannedQty / totalExpectedQty) * 100) : 0;
 
+  // Lista única de operadores/duplas que já biparam ou concluíram nichos
+  const allOperators = useMemo(() => {
+    const set = new Set<string>();
+    scans.forEach((s) => {
+      if (s.scannedBy.trim()) set.add(s.scannedBy.trim());
+    });
+    completedNiches.forEach((n) => {
+      if (n.completedBy.trim()) set.add(n.completedBy.trim());
+    });
+    return Array.from(set).sort((a, b) => a.localeCompare(b, 'pt-BR'));
+  }, [scans, completedNiches]);
+
+  // Bipes filtrados pelo operador selecionado (para o relatório)
+  const scansForReport = useMemo(() => {
+    if (selectedOperator === 'TODOS') return scans;
+    return scans.filter((s) => s.scannedBy.trim() === selectedOperator);
+  }, [scans, selectedOperator]);
+
   const scanCountByNormCode = useMemo(() => {
     const map = new Map<string, number>();
-    for (const s of scans) {
+    for (const s of scansForReport) {
       const key = normalizeCode(s.ean);
       if (!key) continue;
       map.set(key, (map.get(key) || 0) + 1);
     }
     return map;
-  }, [scans]);
+  }, [scansForReport]);
 
   const scanCountByNiche = useMemo(() => {
     const map = new Map<string, number>();
@@ -755,7 +778,8 @@ export default function InventoryPage() {
           normalizeCode(item.codigoInterno) === normCode || normalizeCode(item.ean) === normCode
       );
       if (!alreadyMatched) {
-        const originalSample = scans.find((s) => normalizeCode(s.ean) === normCode)?.ean || normCode;
+        const originalSample =
+          scansForReport.find((s) => normalizeCode(s.ean) === normCode)?.ean || normCode;
         map.set(`unlisted_${normCode}`, {
           key: `unlisted_${normCode}`,
           ean: originalSample,
@@ -777,7 +801,7 @@ export default function InventoryPage() {
         financialDiff: diff * r.preco,
       };
     });
-  }, [expectedList, scans, scanCountByNormCode]);
+  }, [expectedList, scansForReport, scanCountByNormCode]);
 
   const allBrands = useMemo(() => {
     const set = new Set(consolidatedReport.map((r) => r.marca));
@@ -795,6 +819,9 @@ export default function InventoryPage() {
     const iQuery = itemSearch.trim().toLowerCase();
 
     return consolidatedReport.filter((r) => {
+      // Quando um operador/dupla específico é filtrado, mostra apenas o que ele bipou
+      if (selectedOperator !== 'TODOS' && r.scannedQty === 0) return false;
+
       if (selectedBrand !== 'TODAS' && r.marca !== selectedBrand) return false;
       if (bQuery && !r.marca.toLowerCase().includes(bQuery)) return false;
 
@@ -814,7 +841,29 @@ export default function InventoryPage() {
       if (statusFilter === 'ok') return r.diff === 0 && r.expectedQty > 0;
       return true;
     });
-  }, [consolidatedReport, selectedBrand, brandSearch, itemSearch, statusFilter]);
+  }, [
+    consolidatedReport,
+    selectedOperator,
+    selectedBrand,
+    brandSearch,
+    itemSearch,
+    statusFilter,
+  ]);
+
+  const filteredCompletedNiches = useMemo(() => {
+    if (selectedOperator === 'TODOS') return completedNiches;
+    return completedNiches.filter((n) => n.completedBy.trim() === selectedOperator);
+  }, [completedNiches, selectedOperator]);
+
+  // Rastreador de código por nicho/operador
+  const tracedScans = useMemo(() => {
+    const q = traceCodeInput.trim();
+    if (!q) return [];
+    const normQ = normalizeCode(q);
+    return scans.filter(
+      (s) => s.ean.includes(q) || (normQ !== '' && normalizeCode(s.ean) === normQ)
+    );
+  }, [scans, traceCodeInput]);
 
   const totalPages = Math.max(1, Math.ceil(filteredReport.length / pageSize));
   const safeCurrentPage = Math.min(currentPage, totalPages);
@@ -855,7 +904,7 @@ export default function InventoryPage() {
   };
 
   const handleDownloadNichesExcel = () => {
-    const rows = completedNiches.map((n) => {
+    const rows = filteredCompletedNiches.map((n) => {
       const currentNicheScans = scanCountByNiche.get(n.nicheName.trim()) || 0;
       const currentDiff = n.manualTarget !== null ? currentNicheScans - n.manualTarget : '';
       return {
@@ -1007,8 +1056,8 @@ export default function InventoryPage() {
                       type="text"
                       value={operatorName}
                       onChange={(e) => setOperatorName(e.target.value)}
-                      placeholder="Seu nome"
-                      className="bg-slate-800 border border-slate-700 rounded-lg px-3 py-1.5 text-white text-sm"
+                      placeholder="Operador ou Dupla (ex: Dupla 1 - João/Ana)"
+                      className="bg-slate-800 border border-slate-700 rounded-lg px-3 py-1.5 text-white text-sm min-w-[220px]"
                     />
                   </div>
 
@@ -1229,7 +1278,7 @@ export default function InventoryPage() {
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
                 <div className="relative">
                   <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                   <input
@@ -1255,6 +1304,21 @@ export default function InventoryPage() {
                   {searchableBrands.map((b) => (
                     <option key={b} value={b}>
                       {b}
+                    </option>
+                  ))}
+                </select>
+
+                <select
+                  value={selectedOperator}
+                  onChange={(e) => setSelectedOperator(e.target.value)}
+                  className="bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white outline-none focus:border-emerald-500"
+                >
+                  <option value="TODOS">
+                    Todos os operadores/duplas ({allOperators.length})
+                  </option>
+                  {allOperators.map((op) => (
+                    <option key={op} value={op}>
+                      {op}
                     </option>
                   ))}
                 </select>
@@ -1404,6 +1468,80 @@ export default function InventoryPage() {
               </div>
             </section>
 
+            {/* Rastreador de Código por Nicho e Operador */}
+            <section className="bg-slate-900 border border-slate-800 rounded-xl p-6 space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                <div className="flex items-center gap-2">
+                  <MapPin className="w-5 h-5 text-amber-400" />
+                  <div>
+                    <h3 className="text-lg font-semibold text-white">
+                      Rastreador de Código (Onde foi bipado?)
+                    </h3>
+                    <p className="text-xs text-slate-400">
+                      Cole aqui um código inválido apontado pelo ERP para descobrir exatamente em qual nicho e por qual dupla ele foi bipado.
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              <div className="relative max-w-md">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={traceCodeInput}
+                  onChange={(e) => setTraceCodeInput(e.target.value)}
+                  placeholder="Digite ou cole o código para rastrear..."
+                  className="w-full pl-9 pr-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-sm text-white outline-none focus:border-amber-500"
+                />
+              </div>
+
+              {traceCodeInput.trim() !== '' && (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse text-sm">
+                    <thead>
+                      <tr className="border-b border-slate-800 text-slate-400">
+                        <th className="py-2 px-3">Código Bipado</th>
+                        <th className="py-2 px-3">Nicho</th>
+                        <th className="py-2 px-3">Operador / Dupla</th>
+                        <th className="py-2 px-3 text-right">Data / Hora</th>
+                        <th className="py-2 px-3 text-right">Ação</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/70">
+                      {tracedScans.slice(0, 100).map((s) => (
+                        <tr key={s.id} className="hover:bg-slate-800/30">
+                          <td className="py-2 px-3 font-mono font-semibold text-amber-400">{s.ean}</td>
+                          <td className="py-2 px-3 text-white font-medium">{s.nicheName}</td>
+                          <td className="py-2 px-3 text-slate-300">{s.scannedBy}</td>
+                          <td className="py-2 px-3 text-right text-xs text-slate-400">
+                            {new Date(s.createdAtMs).toLocaleString('pt-BR')}
+                          </td>
+                          <td className="py-2 px-3 text-right">
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteSingleScan(s)}
+                              title="Excluir este bipe"
+                              className="p-1.5 rounded-lg text-slate-400 hover:text-rose-400 hover:bg-rose-950/50 transition"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                      {tracedScans.length === 0 && (
+                        <tr>
+                          <td colSpan={5} className="py-6 text-center text-slate-500 text-sm">
+                            Nenhuma bipagem encontrada para "{traceCodeInput}".
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </section>
+
+            {/* Nichos Concluídos pela Equipe */}
             <section className="bg-slate-900 border border-slate-800 rounded-xl p-6 space-y-4">
               <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
                 <div className="flex items-center gap-2">
@@ -1418,7 +1556,7 @@ export default function InventoryPage() {
                   </div>
                 </div>
 
-                {completedNiches.length > 0 && (
+                {filteredCompletedNiches.length > 0 && (
                   <button
                     type="button"
                     onClick={handleDownloadNichesExcel}
@@ -1444,7 +1582,7 @@ export default function InventoryPage() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-800/70">
-                    {completedNiches.map((n) => {
+                    {filteredCompletedNiches.map((n) => {
                       const currentNicheScans = scanCountByNiche.get(n.nicheName.trim()) || 0;
                       const currentDiff =
                         n.manualTarget !== null ? currentNicheScans - n.manualTarget : null;
@@ -1493,10 +1631,10 @@ export default function InventoryPage() {
                         </tr>
                       );
                     })}
-                    {completedNiches.length === 0 && (
+                    {filteredCompletedNiches.length === 0 && (
                       <tr>
                         <td colSpan={7} className="py-6 text-center text-slate-500 text-sm">
-                          Nenhum nicho concluído ainda.
+                          Nenhum nicho concluído encontrado.
                         </td>
                       </tr>
                     )}
