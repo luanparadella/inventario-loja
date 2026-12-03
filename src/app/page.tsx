@@ -34,7 +34,8 @@ import {
   MapPin,
   Eye,
   X,
-  HelpCircle,
+  FolderArchive,
+  Eraser,
 } from 'lucide-react';
 import { db } from '@/lib/firebase';
 
@@ -74,11 +75,135 @@ interface CompletedNicheRecord {
   completedAtMs: number;
 }
 
+interface ZipEntryInput {
+  path: string;
+  data: Uint8Array | string;
+}
+
 const SESSION_ID = 'sessao-ativa-loja';
 const CHUNK_SIZE = 75;
 const BATCH_LIMIT = 3;
 const MAX_BATCH_SCAN_QTY = 5000;
 const TARGET_CODE_LENGTH = 13;
+
+// --- Gerador de arquivo ZIP sem dependência externa ---
+const CRC_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) {
+      c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32(bytes: Uint8Array): number {
+  let crc = 0xffffffff;
+  for (let i = 0; i < bytes.length; i++) {
+    crc = CRC_TABLE[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function createZipBlob(entries: ZipEntryInput[]): Blob {
+  const encoder = new TextEncoder();
+  const localParts: Uint8Array[] = [];
+  const centralParts: Uint8Array[] = [];
+  let offset = 0;
+
+  for (const entry of entries) {
+    const normalizedPath = entry.path.replace(/^\/+/, '');
+    const nameBytes = encoder.encode(normalizedPath);
+    const dataBytes =
+      typeof entry.data === 'string' ? encoder.encode(entry.data) : entry.data;
+    const checksum = crc32(dataBytes);
+
+    // Local file header (30 bytes + name)
+    const localHeader = new Uint8Array(30 + nameBytes.length);
+    const lv = new DataView(localHeader.buffer);
+    lv.setUint32(0, 0x04034b50, true);
+    lv.setUint16(4, 20, true);
+    lv.setUint16(6, 0x0800, true); // UTF-8
+    lv.setUint16(8, 0, true); // STORE (sem compressão)
+    lv.setUint16(10, 0, true);
+    lv.setUint16(12, 0x0021, true);
+    lv.setUint32(14, checksum, true);
+    lv.setUint32(18, dataBytes.length, true);
+    lv.setUint32(22, dataBytes.length, true);
+    lv.setUint16(26, nameBytes.length, true);
+    lv.setUint16(28, 0, true);
+    localHeader.set(nameBytes, 30);
+
+    localParts.push(localHeader, dataBytes);
+
+    // Central directory header (46 bytes + name)
+    const centralHeader = new Uint8Array(46 + nameBytes.length);
+    const cv = new DataView(centralHeader.buffer);
+    cv.setUint32(0, 0x02014b50, true);
+    cv.setUint16(4, 20, true);
+    cv.setUint16(6, 20, true);
+    cv.setUint16(8, 0x0800, true);
+    cv.setUint16(10, 0, true);
+    cv.setUint16(12, 0, true);
+    cv.setUint16(14, 0x0021, true);
+    cv.setUint32(16, checksum, true);
+    cv.setUint32(20, dataBytes.length, true);
+    cv.setUint32(24, dataBytes.length, true);
+    cv.setUint16(28, nameBytes.length, true);
+    cv.setUint16(30, 0, true);
+    cv.setUint16(32, 0, true);
+    cv.setUint16(34, 0, true);
+    cv.setUint16(36, 0, true);
+    cv.setUint32(38, 0, true);
+    cv.setUint32(42, offset, true);
+    centralHeader.set(nameBytes, 46);
+
+    centralParts.push(centralHeader);
+    offset += localHeader.length + dataBytes.length;
+  }
+
+  const centralSize = centralParts.reduce((acc, p) => acc + p.length, 0);
+  const eocd = new Uint8Array(22);
+  const ev = new DataView(eocd.buffer);
+  ev.setUint32(0, 0x06054b50, true);
+  ev.setUint16(4, 0, true);
+  ev.setUint16(6, 0, true);
+  ev.setUint16(8, entries.length, true);
+  ev.setUint16(10, entries.length, true);
+  ev.setUint32(12, centralSize, true);
+  ev.setUint32(16, offset, true);
+  ev.setUint16(20, 0, true);
+
+  const totalSize = offset + centralSize + eocd.length;
+  const out = new Uint8Array(totalSize);
+  let pos = 0;
+
+  for (const part of [...localParts, ...centralParts, eocd]) {
+    out.set(part, pos);
+    pos += part.length;
+  }
+
+  return new Blob([out], { type: 'application/zip' });
+}
+
+function sanitizeFolderName(name: string) {
+  const cleaned = String(name || 'Geral')
+    .trim()
+    .replace(/[\\/:*?"<>|]+/g, '_')
+    .replace(/\s+/g, '_');
+  return cleaned || 'Geral';
+}
+
+function triggerBlobDownload(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(url);
+}
 
 function normalizeHeader(h: string) {
   return String(h || '')
@@ -92,11 +217,6 @@ function normalizeCode(val: string) {
   const cleaned = String(val || '').trim();
   const withoutZeros = cleaned.replace(/^0+/, '');
   return withoutZeros || (cleaned ? '0' : '');
-}
-
-function isUnassignedNiche(nicheName?: string) {
-  const clean = String(nicheName || '').trim().toLowerCase();
-  return clean === '' || clean === 'sem nicho';
 }
 
 function standardizeTo13Digits(rawCode: string, matchedProduct?: ExpectedProduct) {
@@ -157,6 +277,7 @@ export default function InventoryPage() {
   const [completedNiches, setCompletedNiches] = useState<CompletedNicheRecord[]>([]);
   const [uploading, setUploading] = useState(false);
   const [savingScan, setSavingScan] = useState(false);
+  const [resettingInventory, setResettingInventory] = useState(false);
   const [uploadProgress, setUploadProgress] = useState('');
   const [mappedInfo, setMappedInfo] = useState('');
 
@@ -189,6 +310,11 @@ export default function InventoryPage() {
 
   // Detalhes dos códigos bipados de um nicho específico
   const [selectedNicheDetail, setSelectedNicheDetail] = useState<string | null>(null);
+
+  // Modal de reset completo do inventário
+  const [showResetModal, setShowResetModal] = useState(false);
+  const [removeActiveSheet, setRemoveActiveSheet] = useState(false);
+  const [saveAllReports, setSaveAllReports] = useState(true);
 
   const scanInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -245,7 +371,7 @@ export default function InventoryPage() {
               id: d.id,
               ean: String(data.ean || ''),
               scannedBy: String(data.scannedBy || ''),
-              nicheName: String(data.nicheName || ''),
+              nicheName: String(data.nicheName || 'Geral'),
               createdAtMs: Number(data.createdAtMs || 0),
             };
           })
@@ -521,7 +647,7 @@ export default function InventoryPage() {
     const standardizedCode = standardizeTo13Digits(code, matchedProduct);
 
     const baseTimeMs = Date.now();
-    const nicheLabel = String(currentNiche || '').trim();
+    const nicheLabel = (currentNiche || 'Geral').trim();
     const actor = (operatorName || 'Operador').trim();
 
     setSavingScan(true);
@@ -560,16 +686,15 @@ export default function InventoryPage() {
       const qtdLabel = parsedQty > 1 ? `${parsedQty}x ` : '';
       const paddedNote =
         standardizedCode !== code ? ` (padronizado: ${standardizedCode})` : '';
-      const nicheNote = nicheLabel ? `em ${nicheLabel}` : '(SEM NICHO definido)';
       setAlertMsg(
         existsInErp
           ? {
               type: 'success',
-              text: `Bipado ${qtdLabel}código ${code}${paddedNote} ${nicheNote}.`,
+              text: `Bipado ${qtdLabel}código ${code}${paddedNote} em ${nicheLabel}.`,
             }
           : {
               type: 'warning',
-              text: `${qtdLabel}código válido (${code}${paddedNote}) bipado ${nicheNote}, mas NÃO consta na planilha do ERP.`,
+              text: `${qtdLabel}código válido (${code}${paddedNote}) bipado em ${nicheLabel}, mas NÃO consta na planilha do ERP.`,
             }
       );
     } catch (err: unknown) {
@@ -621,7 +746,7 @@ export default function InventoryPage() {
   const handleDeleteCompletedNiche = async (nicheId: string, nicheName: string) => {
     const cleanNiche = nicheName.trim();
     const scansToDelete = scans.filter(
-      (s) => (s.nicheName || '').trim() === cleanNiche
+      (s) => (s.nicheName || 'Geral').trim() === cleanNiche
     );
 
     const ok = window.confirm(
@@ -725,11 +850,6 @@ export default function InventoryPage() {
   const progressPct =
     totalExpectedQty > 0 ? Math.min(100, (totalScannedQty / totalExpectedQty) * 100) : 0;
 
-  // Bipes avulsos sem nicho definido
-  const unassignedScans = useMemo(() => {
-    return scans.filter((s) => isUnassignedNiche(s.nicheName));
-  }, [scans]);
-
   const allOperators = useMemo(() => {
     const set = new Set<string>();
     scans.forEach((s) => {
@@ -759,8 +879,7 @@ export default function InventoryPage() {
   const scanCountByNiche = useMemo(() => {
     const map = new Map<string, number>();
     for (const s of scans) {
-      const key = (s.nicheName || '').trim();
-      if (!key) continue;
+      const key = (s.nicheName || 'Geral').trim();
       map.set(key, (map.get(key) || 0) + 1);
     }
     return map;
@@ -895,7 +1014,7 @@ export default function InventoryPage() {
   const selectedNicheScans = useMemo(() => {
     if (!selectedNicheDetail) return [];
     const target = selectedNicheDetail.trim();
-    return scans.filter((s) => (s.nicheName || '').trim() === target);
+    return scans.filter((s) => (s.nicheName || 'Geral').trim() === target);
   }, [scans, selectedNicheDetail]);
 
   const tracedScans = useMemo(() => {
@@ -919,25 +1038,127 @@ export default function InventoryPage() {
     const chronological = [...scans].reverse();
     const content = chronological.map((s) => s.ean).join('\n');
     const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `codigos-bipados-${new Date().toISOString().slice(0, 10)}.txt`;
-    a.click();
-    URL.revokeObjectURL(url);
+    triggerBlobDownload(blob, `codigos-bipados-${new Date().toISOString().slice(0, 10)}.txt`);
   };
 
   const handleDownloadNicheTxt = (nicheName: string, nicheScans: ScanRecord[]) => {
     const chronological = [...nicheScans].reverse();
     const content = chronological.map((s) => s.ean).join('\n');
     const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    const safeName = nicheName.replace(/[^a-zA-Z0-9_-]/g, '_');
-    a.href = url;
-    a.download = `nicho-${safeName}-${new Date().toISOString().slice(0, 10)}.txt`;
-    a.click();
-    URL.revokeObjectURL(url);
+    const safeName = sanitizeFolderName(nicheName);
+    triggerBlobDownload(blob, `nicho-${safeName}-${new Date().toISOString().slice(0, 10)}.txt`);
+  };
+
+  const buildNichesZipEntries = (): ZipEntryInput[] => {
+    const grouped = new Map<string, { displayName: string; list: ScanRecord[] }>();
+
+    for (const s of scans) {
+      const displayName = (s.nicheName || 'Geral').trim() || 'Geral';
+      const folderKey = sanitizeFolderName(displayName);
+      const current = grouped.get(folderKey) || { displayName, list: [] };
+      current.list.push(s);
+      grouped.set(folderKey, current);
+    }
+
+    for (const n of completedNiches) {
+      const displayName = (n.nicheName || 'Nicho').trim() || 'Nicho';
+      const folderKey = sanitizeFolderName(displayName);
+      if (!grouped.has(folderKey)) {
+        grouped.set(folderKey, { displayName, list: [] });
+      }
+    }
+
+    const entries: ZipEntryInput[] = [];
+    for (const [folderKey, { list }] of grouped.entries()) {
+      const chronological = [...list].reverse();
+      const txtContent = chronological.map((item) => item.ean).join('\n');
+      entries.push({
+        path: `${folderKey}/${folderKey}.txt`,
+        data: txtContent,
+      });
+    }
+
+    return entries;
+  };
+
+  const handleDownloadAllNichesZip = () => {
+    const entries = buildNichesZipEntries();
+    if (entries.length === 0) {
+      setAlertMsg({
+        type: 'warning',
+        text: 'Não há nichos ou códigos bipados para gerar o arquivo ZIP.',
+      });
+      return;
+    }
+
+    const zipBlob = createZipBlob(entries);
+    triggerBlobDownload(zipBlob, `nichos-separados-${new Date().toISOString().slice(0, 10)}.zip`);
+  };
+
+  const buildFullInventoryZipBlob = (): Blob => {
+    const today = new Date().toISOString().slice(0, 10);
+    const entries: ZipEntryInput[] = [];
+
+    // 1. TXT geral com todos os códigos bipados
+    const chronologicalScans = [...scans].reverse();
+    entries.push({
+      path: `codigos-bipados-${today}.txt`,
+      data: chronologicalScans.map((s) => s.ean).join('\n'),
+    });
+
+    // 2. Relatório geral em XLSX
+    const reportRows = consolidatedReport.map((r) => ({
+      Codigo_Interno: r.codigoInterno,
+      EAN: r.ean,
+      Referencia: r.referencia,
+      Marca: r.marca,
+      Preco: r.preco,
+      Qtd_ERP: r.expectedQty,
+      Qtd_Bipada: r.scannedQty,
+      Divergencia: r.diff,
+      Impacto_Financeiro: Number(r.financialDiff.toFixed(2)),
+    }));
+    const wsReport = XLSX.utils.json_to_sheet(reportRows);
+    const wbReport = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wbReport, wsReport, 'Inventario');
+    const reportXlsxBytes = XLSX.write(wbReport, { bookType: 'xlsx', type: 'array' }) as Uint8Array;
+    entries.push({
+      path: `relatorio-inventario-${today}.xlsx`,
+      data: reportXlsxBytes,
+    });
+
+    // 3. Relatório de nichos concluídos em XLSX
+    const nicheRows = completedNiches.map((n) => {
+      const currentNicheScans = scanCountByNiche.get(n.nicheName.trim()) || 0;
+      const currentDiff = n.manualTarget !== null ? currentNicheScans - n.manualTarget : '';
+      return {
+        Nicho: n.nicheName,
+        Responsavel: n.completedBy,
+        Bipados_Atuais: currentNicheScans,
+        Bipados_Fechamento: n.countedScanned,
+        Contado_Manual: n.manualTarget ?? '',
+        Diferenca_Atual: currentDiff,
+        Data_Hora: new Date(n.completedAtMs).toLocaleString('pt-BR'),
+      };
+    });
+    const wsNiches = XLSX.utils.json_to_sheet(nicheRows);
+    const wbNiches = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wbNiches, wsNiches, 'Nichos_Concluidos');
+    const nichesXlsxBytes = XLSX.write(wbNiches, { bookType: 'xlsx', type: 'array' }) as Uint8Array;
+    entries.push({
+      path: `nichos-concluidos-${today}.xlsx`,
+      data: nichesXlsxBytes,
+    });
+
+    // 4. Cada nicho em sua própria pasta com seu TXT
+    for (const nicheEntry of buildNichesZipEntries()) {
+      entries.push({
+        path: `nichos/${nicheEntry.path}`,
+        data: nicheEntry.data,
+      });
+    }
+
+    return createZipBlob(entries);
   };
 
   const handleDownloadExcel = () => {
@@ -978,6 +1199,69 @@ export default function InventoryPage() {
     XLSX.writeFile(wb, `nichos-concluidos-${new Date().toISOString().slice(0, 10)}.xlsx`);
   };
 
+  const deleteDocsInBatches = async (collectionName: string) => {
+    const snap = await getDocs(
+      query(collection(db, collectionName), where('sessionId', '==', SESSION_ID))
+    );
+    const docsList = snap.docs;
+    for (let i = 0; i < docsList.length; i += 400) {
+      const batch = writeBatch(db);
+      docsList.slice(i, i + 400).forEach((d) => batch.delete(d.ref));
+      await batch.commit();
+    }
+  };
+
+  const handleConfirmResetInventory = async () => {
+    if (resettingInventory) return;
+    setResettingInventory(true);
+    setAlertMsg(null);
+
+    try {
+      if (saveAllReports) {
+        const zipBlob = buildFullInventoryZipBlob();
+        triggerBlobDownload(
+          zipBlob,
+          `backup-inventario-completo-${new Date().toISOString().slice(0, 10)}.zip`
+        );
+      }
+
+      await deleteDocsInBatches('inventory_scans');
+      await deleteDocsInBatches('inventory_niches');
+
+      if (removeActiveSheet) {
+        await deleteDocsInBatches('inventory_expected_blocks');
+        setExpectedList([]);
+        setMappedInfo('');
+        setStep('upload');
+      } else {
+        setStep('scan');
+      }
+
+      setNicheCount(0);
+      setNicheTarget(null);
+      setNicheTargetInput('');
+      setSelectedNicheDetail(null);
+      setTraceCodeInput('');
+      setShowResetModal(false);
+
+      setAlertMsg({
+        type: 'success',
+        text: removeActiveSheet
+          ? 'Inventário zerado e planilha ativa removida.'
+          : 'Inventário zerado do zero, mantendo a planilha ERP ativa.',
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error('Erro ao zerar inventário:', err);
+      setAlertMsg({
+        type: 'error',
+        text: `Erro ao zerar o inventário: ${msg}`,
+      });
+    } finally {
+      setResettingInventory(false);
+    }
+  };
+
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 p-4 md:p-8">
       <div className="max-w-7xl mx-auto space-y-6">
@@ -987,11 +1271,11 @@ export default function InventoryPage() {
               Inventário de Loja — Colaborativo Online
             </h1>
             <p className="text-sm text-slate-400">
-              Carga ERP, bipagem ao vivo, controle por nicho, relatório paginado e exportação TXT.
+              Carga ERP, bipagem ao vivo, controle por nicho, relatório paginado e exportação TXT/ZIP.
             </p>
           </div>
 
-          <div className="flex flex-wrap gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <button
               onClick={() => setStep('upload')}
               className={`px-4 py-2 rounded-lg text-sm font-medium transition ${
@@ -1021,6 +1305,14 @@ export default function InventoryPage() {
               }`}
             >
               3. Relatório & TXT
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowResetModal(true)}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-rose-950/80 hover:bg-rose-900 border border-rose-700/70 text-rose-200 text-sm font-medium transition"
+            >
+              <Eraser className="w-4 h-4" />
+              Zerar Inventário
             </button>
           </div>
         </header>
@@ -1103,7 +1395,7 @@ export default function InventoryPage() {
         {step === 'scan' && (
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
             <div className="lg:col-span-2 space-y-6">
-              <section className="bg-slate-900 border border-slate-800 rounded-xl p-6 space-y-4">
+              <section className="bg-slate-900 border border-slate-800 rounded-xl p-6 space-y-5">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div className="flex items-center gap-2 text-sm text-slate-300">
                     <Users className="w-4 h-4 text-emerald-400" />
@@ -1125,6 +1417,53 @@ export default function InventoryPage() {
                       <Undo2 className="w-3.5 h-3.5" />
                       Excluir Último Código
                     </button>
+                  </div>
+                </div>
+
+                {/* Bloco de Nicho e Contagem logo acima do campo de bipar */}
+                <div className="bg-slate-950/90 border border-slate-800 rounded-xl p-4 space-y-3">
+                  <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-sky-400">
+                    <Layers className="w-4 h-4" />
+                    <span>Defina o nicho e a contagem antes de bipar</span>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
+                    <div className="sm:col-span-2">
+                      <label className="block text-xs text-slate-400 mb-1">
+                        Nome do Nicho / Estante
+                      </label>
+                      <input
+                        type="text"
+                        value={currentNiche}
+                        onChange={(e) => setCurrentNiche(e.target.value)}
+                        placeholder="Ex: Nicho A"
+                        className="w-full px-3 py-2 bg-slate-900 border border-slate-700 focus:border-sky-500 rounded-lg text-sm font-medium text-white outline-none"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-xs text-slate-400 mb-1">
+                        Contagem do Nicho
+                      </label>
+                      <div className="flex items-center gap-2">
+                        <span className="px-3 py-2 rounded-lg bg-slate-900 border border-slate-800 text-sm font-bold text-emerald-400 whitespace-nowrap">
+                          {nicheCount} bip.
+                        </span>
+                        <input
+                          type="number"
+                          min={0}
+                          value={nicheTargetInput}
+                          onChange={(e) => {
+                            setNicheTargetInput(e.target.value);
+                            const v = parseInt(e.target.value, 10);
+                            setNicheTarget(Number.isFinite(v) ? v : null);
+                          }}
+                          placeholder="Meta"
+                          title="Quantidade contada manualmente no nicho"
+                          className="w-full px-2.5 py-2 bg-slate-900 border border-slate-700 focus:border-sky-500 rounded-lg text-sm text-white outline-none"
+                        />
+                      </div>
+                    </div>
                   </div>
                 </div>
 
@@ -1183,9 +1522,7 @@ export default function InventoryPage() {
                     <div key={s.id} className="py-2.5 flex items-center justify-between text-sm">
                       <div className="space-x-3">
                         <span className="font-mono font-semibold text-emerald-400">{s.ean}</span>
-                        <span className="text-slate-400">
-                          • {s.nicheName.trim() ? s.nicheName : 'Sem Nicho'}
-                        </span>
+                        <span className="text-slate-400">• {s.nicheName}</span>
                         <span className="text-slate-500">({s.scannedBy})</span>
                       </div>
                       <button
@@ -1210,42 +1547,13 @@ export default function InventoryPage() {
             <aside className="bg-slate-900 border border-slate-800 rounded-xl p-6 space-y-5 h-fit">
               <div className="flex items-center gap-2">
                 <Layers className="w-5 h-5 text-emerald-400" />
-                <h2 className="text-lg font-semibold">Contagem por Nicho</h2>
-              </div>
-
-              <div className="space-y-3">
-                <div>
-                  <label className="block text-xs text-slate-400 mb-1">Nicho / Estante Atual</label>
-                  <input
-                    type="text"
-                    value={currentNiche}
-                    onChange={(e) => setCurrentNiche(e.target.value)}
-                    placeholder="Ex: Nicho A"
-                    className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-sm text-white"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-xs text-slate-400 mb-1">
-                    Qtd. Contada no Nicho (opcional para conferir)
-                  </label>
-                  <input
-                    type="number"
-                    min={0}
-                    value={nicheTargetInput}
-                    onChange={(e) => {
-                      setNicheTargetInput(e.target.value);
-                      const v = parseInt(e.target.value, 10);
-                      setNicheTarget(Number.isFinite(v) ? v : null);
-                    }}
-                    placeholder="Ex: 35"
-                    className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-lg text-sm text-white"
-                  />
-                </div>
+                <h2 className="text-lg font-semibold">Resumo do Nicho</h2>
               </div>
 
               <div className="bg-slate-950 border border-slate-800 rounded-xl p-4 text-center space-y-1">
-                <p className="text-xs uppercase tracking-wider text-slate-400">Bipados neste nicho</p>
+                <p className="text-xs uppercase tracking-wider text-slate-400">
+                  {currentNiche || 'Nicho Atual'}
+                </p>
                 <p className="text-4xl font-bold text-emerald-400">
                   {nicheCount}
                   {nicheTarget !== null && (
@@ -1322,7 +1630,15 @@ export default function InventoryPage() {
                     className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-semibold transition"
                   >
                     <FileText className="w-4 h-4" />
-                    Baixar TXT (Códigos Bipados)
+                    Baixar TXT (Geral)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleDownloadAllNichesZip}
+                    className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-sm font-semibold transition"
+                  >
+                    <FolderArchive className="w-4 h-4" />
+                    Baixar ZIP dos Nichos
                   </button>
                   <button
                     type="button"
@@ -1525,79 +1841,6 @@ export default function InventoryPage() {
               </div>
             </section>
 
-            {/* Lista avulsa: Códigos Bipados Sem Nicho */}
-            <section className="bg-slate-900 border border-slate-800 rounded-xl p-6 space-y-4">
-              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-                <div className="flex items-center gap-2">
-                  <HelpCircle className="w-5 h-5 text-rose-400" />
-                  <div>
-                    <h3 className="text-lg font-semibold text-white">
-                      Códigos Bipados Sem Nicho ({unassignedScans.length})
-                    </h3>
-                    <p className="text-xs text-slate-400">
-                      Bipes registrados quando o campo de nicho estava vazio ou sem nome definido.
-                    </p>
-                  </div>
-                </div>
-
-                {unassignedScans.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => handleDownloadNicheTxt('sem-nicho', unassignedScans)}
-                    className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-white text-xs font-semibold transition self-start sm:self-auto"
-                  >
-                    <FileText className="w-4 h-4" />
-                    Baixar TXT (Sem Nicho)
-                  </button>
-                )}
-              </div>
-
-              <div className="max-h-72 overflow-y-auto overflow-x-auto">
-                <table className="w-full text-left border-collapse text-sm">
-                  <thead>
-                    <tr className="border-b border-slate-800 text-slate-400 text-xs">
-                      <th className="py-2 px-3">#</th>
-                      <th className="py-2 px-3">Código Bipado</th>
-                      <th className="py-2 px-3">Operador / Dupla</th>
-                      <th className="py-2 px-3 text-right">Data / Hora</th>
-                      <th className="py-2 px-3 text-right">Ação</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-800/60">
-                    {unassignedScans.map((s, idx) => (
-                      <tr key={s.id} className="hover:bg-slate-800/30">
-                        <td className="py-2 px-3 text-xs text-slate-500">{idx + 1}</td>
-                        <td className="py-2 px-3 font-mono font-semibold text-rose-400">
-                          {s.ean}
-                        </td>
-                        <td className="py-2 px-3 text-slate-300">{s.scannedBy}</td>
-                        <td className="py-2 px-3 text-right text-xs text-slate-400">
-                          {new Date(s.createdAtMs).toLocaleString('pt-BR')}
-                        </td>
-                        <td className="py-2 px-3 text-right">
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteSingleScan(s)}
-                            title="Excluir este bipe"
-                            className="p-1.5 rounded-lg text-slate-400 hover:text-rose-400 hover:bg-rose-950/50 transition"
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
-                        </td>
-                      </tr>
-                    ))}
-                    {unassignedScans.length === 0 && (
-                      <tr>
-                        <td colSpan={5} className="py-6 text-center text-slate-500 text-sm">
-                          Nenhum código bipado sem nicho.
-                        </td>
-                      </tr>
-                    )}
-                  </tbody>
-                </table>
-              </div>
-            </section>
-
             {/* Rastreador de Código por Nicho e Operador */}
             <section className="bg-slate-900 border border-slate-800 rounded-xl p-6 space-y-4">
               <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
@@ -1641,9 +1884,7 @@ export default function InventoryPage() {
                       {tracedScans.slice(0, 100).map((s) => (
                         <tr key={s.id} className="hover:bg-slate-800/30">
                           <td className="py-2 px-3 font-mono font-semibold text-amber-400">{s.ean}</td>
-                          <td className="py-2 px-3 text-white font-medium">
-                            {s.nicheName.trim() ? s.nicheName : 'Sem Nicho'}
-                          </td>
+                          <td className="py-2 px-3 text-white font-medium">{s.nicheName}</td>
                           <td className="py-2 px-3 text-slate-300">{s.scannedBy}</td>
                           <td className="py-2 px-3 text-right text-xs text-slate-400">
                             {new Date(s.createdAtMs).toLocaleString('pt-BR')}
@@ -1688,16 +1929,28 @@ export default function InventoryPage() {
                   </div>
                 </div>
 
-                {filteredCompletedNiches.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={handleDownloadNichesExcel}
-                    className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-white text-xs font-semibold transition self-start sm:self-auto"
-                  >
-                    <FileSpreadsheet className="w-4 h-4" />
-                    Exportar Nichos (.xlsx)
-                  </button>
-                )}
+                <div className="flex flex-wrap gap-2 self-start sm:self-auto">
+                  {filteredCompletedNiches.length > 0 && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={handleDownloadAllNichesZip}
+                        className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold transition"
+                      >
+                        <FolderArchive className="w-4 h-4" />
+                        Baixar ZIP (Pastas por Nicho)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleDownloadNichesExcel}
+                        className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-white text-xs font-semibold transition"
+                      >
+                        <FileSpreadsheet className="w-4 h-4" />
+                        Exportar Nichos (.xlsx)
+                      </button>
+                    </>
+                  )}
+                </div>
               </div>
 
               <div className="overflow-x-auto">
@@ -1893,6 +2146,103 @@ export default function InventoryPage() {
                 </div>
               )}
             </section>
+          </div>
+        )}
+
+        {/* Modal de Confirmação para Zerar Inventário */}
+        {showResetModal && (
+          <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
+            <div className="bg-slate-900 border border-slate-700 rounded-2xl max-w-md w-full p-6 space-y-5 shadow-2xl">
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <h3 className="text-lg font-bold text-white">Zerar Inventário</h3>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    Escolha como deseja limpar os dados antes de iniciar um novo inventário.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowResetModal(false)}
+                  disabled={resettingInventory}
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="space-y-4 text-sm">
+                <div className="bg-slate-950 border border-slate-800 rounded-xl p-3.5 space-y-2.5">
+                  <p className="font-medium text-slate-200">
+                    Gostaria de remover a planilha ativa:
+                  </p>
+                  <div className="flex items-center gap-6">
+                    <label className="inline-flex items-center gap-2 cursor-pointer text-slate-300">
+                      <input
+                        type="checkbox"
+                        checked={removeActiveSheet}
+                        onChange={(e) => setRemoveActiveSheet(e.target.checked)}
+                        className="w-4 h-4 accent-rose-500 rounded"
+                      />
+                      <span>Sim</span>
+                    </label>
+                    <label className="inline-flex items-center gap-2 cursor-pointer text-slate-300">
+                      <input
+                        type="checkbox"
+                        checked={!removeActiveSheet}
+                        onChange={(e) => setRemoveActiveSheet(!e.target.checked)}
+                        className="w-4 h-4 accent-emerald-500 rounded"
+                      />
+                      <span>Não</span>
+                    </label>
+                  </div>
+                </div>
+
+                <div className="bg-slate-950 border border-slate-800 rounded-xl p-3.5 space-y-2.5">
+                  <p className="font-medium text-slate-200">
+                    Gostaria de salvar todos os relatório:
+                  </p>
+                  <div className="flex items-center gap-6">
+                    <label className="inline-flex items-center gap-2 cursor-pointer text-slate-300">
+                      <input
+                        type="checkbox"
+                        checked={saveAllReports}
+                        onChange={(e) => setSaveAllReports(e.target.checked)}
+                        className="w-4 h-4 accent-emerald-500 rounded"
+                      />
+                      <span>Sim</span>
+                    </label>
+                    <label className="inline-flex items-center gap-2 cursor-pointer text-slate-300">
+                      <input
+                        type="checkbox"
+                        checked={!saveAllReports}
+                        onChange={(e) => setSaveAllReports(!e.target.checked)}
+                        className="w-4 h-4 accent-rose-500 rounded"
+                      />
+                      <span>Não</span>
+                    </label>
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowResetModal(false)}
+                  disabled={resettingInventory}
+                  className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-sm font-medium transition"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  onClick={handleConfirmResetInventory}
+                  disabled={resettingInventory}
+                  className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-white text-sm font-semibold transition"
+                >
+                  {resettingInventory ? 'Zerando...' : 'Confirmar e Zerar'}
+                </button>
+              </div>
+            </div>
           </div>
         )}
       </div>
