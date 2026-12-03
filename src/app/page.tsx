@@ -109,7 +109,7 @@ function crc32(bytes: Uint8Array): number {
 
 function createZipBlob(entries: ZipEntryInput[]): Blob {
   const encoder = new TextEncoder();
-  const localParts: Uint8Array[] = [];
+  const parts: BlobPart[] = [];
   const centralParts: Uint8Array[] = [];
   let offset = 0;
 
@@ -117,12 +117,17 @@ function createZipBlob(entries: ZipEntryInput[]): Blob {
     const normalizedPath = entry.path.replace(/^\/+/, '');
     const nameBytes = encoder.encode(normalizedPath);
     const dataBytes =
-      typeof entry.data === 'string' ? encoder.encode(entry.data) : entry.data;
-    const checksum = crc32(dataBytes);
+      typeof entry.data === 'string'
+        ? encoder.encode(entry.data)
+        : new Uint8Array(entry.data);
+
+    const dataLen = dataBytes.length >>> 0;
+    const nameLen = nameBytes.length >>> 0;
+    const checksum = crc32(dataBytes) >>> 0;
 
     // Local file header (30 bytes + name)
-    const localHeader = new Uint8Array(30 + nameBytes.length);
-    const lv = new DataView(localHeader.buffer);
+    const localHeader = new Uint8Array(30 + nameLen);
+    const lv = new DataView(localHeader.buffer, localHeader.byteOffset, localHeader.byteLength);
     lv.setUint32(0, 0x04034b50, true);
     lv.setUint16(4, 20, true);
     lv.setUint16(6, 0x0800, true); // UTF-8
@@ -130,17 +135,17 @@ function createZipBlob(entries: ZipEntryInput[]): Blob {
     lv.setUint16(10, 0, true);
     lv.setUint16(12, 0x0021, true);
     lv.setUint32(14, checksum, true);
-    lv.setUint32(18, dataBytes.length, true);
-    lv.setUint32(22, dataBytes.length, true);
-    lv.setUint16(26, nameBytes.length, true);
+    lv.setUint32(18, dataLen, true);
+    lv.setUint32(22, dataLen, true);
+    lv.setUint16(26, nameLen, true);
     lv.setUint16(28, 0, true);
     localHeader.set(nameBytes, 30);
 
-    localParts.push(localHeader, dataBytes);
+    parts.push(localHeader, dataBytes);
 
     // Central directory header (46 bytes + name)
-    const centralHeader = new Uint8Array(46 + nameBytes.length);
-    const cv = new DataView(centralHeader.buffer);
+    const centralHeader = new Uint8Array(46 + nameLen);
+    const cv = new DataView(centralHeader.buffer, centralHeader.byteOffset, centralHeader.byteLength);
     cv.setUint32(0, 0x02014b50, true);
     cv.setUint16(4, 20, true);
     cv.setUint16(6, 20, true);
@@ -149,43 +154,36 @@ function createZipBlob(entries: ZipEntryInput[]): Blob {
     cv.setUint16(12, 0, true);
     cv.setUint16(14, 0x0021, true);
     cv.setUint32(16, checksum, true);
-    cv.setUint32(20, dataBytes.length, true);
-    cv.setUint32(24, dataBytes.length, true);
-    cv.setUint16(28, nameBytes.length, true);
+    cv.setUint32(20, dataLen, true);
+    cv.setUint32(24, dataLen, true);
+    cv.setUint16(28, nameLen, true);
     cv.setUint16(30, 0, true);
     cv.setUint16(32, 0, true);
     cv.setUint16(34, 0, true);
     cv.setUint16(36, 0, true);
     cv.setUint32(38, 0, true);
-    cv.setUint32(42, offset, true);
+    cv.setUint32(42, offset >>> 0, true);
     centralHeader.set(nameBytes, 46);
 
     centralParts.push(centralHeader);
-    offset += localHeader.length + dataBytes.length;
+    offset += 30 + nameLen + dataLen;
   }
 
-  const centralSize = centralParts.reduce((acc, p) => acc + p.length, 0);
+  const centralSize = centralParts.reduce((acc, p) => acc + p.length, 0) >>> 0;
   const eocd = new Uint8Array(22);
-  const ev = new DataView(eocd.buffer);
+  const ev = new DataView(eocd.buffer, eocd.byteOffset, eocd.byteLength);
   ev.setUint32(0, 0x06054b50, true);
   ev.setUint16(4, 0, true);
   ev.setUint16(6, 0, true);
   ev.setUint16(8, entries.length, true);
   ev.setUint16(10, entries.length, true);
   ev.setUint32(12, centralSize, true);
-  ev.setUint32(16, offset, true);
+  ev.setUint32(16, offset >>> 0, true);
   ev.setUint16(20, 0, true);
 
-  const totalSize = offset + centralSize + eocd.length;
-  const out = new Uint8Array(totalSize);
-  let pos = 0;
+  parts.push(...centralParts, eocd);
 
-  for (const part of [...localParts, ...centralParts, eocd]) {
-    out.set(part, pos);
-    pos += part.length;
-  }
-
-  return new Blob([out], { type: 'application/zip' });
+  return new Blob(parts, { type: 'application/zip' });
 }
 
 function sanitizeFolderName(name: string) {
@@ -1121,7 +1119,8 @@ export default function InventoryPage() {
     const wsReport = XLSX.utils.json_to_sheet(reportRows);
     const wbReport = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wbReport, wsReport, 'Inventario');
-    const reportXlsxBytes = XLSX.write(wbReport, { bookType: 'xlsx', type: 'array' }) as Uint8Array;
+    const reportXlsxRaw = XLSX.write(wbReport, { bookType: 'xlsx', type: 'array' });
+    const reportXlsxBytes = new Uint8Array(reportXlsxRaw as ArrayBuffer);
     entries.push({
       path: `relatorio-inventario-${today}.xlsx`,
       data: reportXlsxBytes,
@@ -1144,7 +1143,8 @@ export default function InventoryPage() {
     const wsNiches = XLSX.utils.json_to_sheet(nicheRows);
     const wbNiches = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wbNiches, wsNiches, 'Nichos_Concluidos');
-    const nichesXlsxBytes = XLSX.write(wbNiches, { bookType: 'xlsx', type: 'array' }) as Uint8Array;
+    const nichesXlsxRaw = XLSX.write(wbNiches, { bookType: 'xlsx', type: 'array' });
+    const nichesXlsxBytes = new Uint8Array(nichesXlsxRaw as ArrayBuffer);
     entries.push({
       path: `nichos-concluidos-${today}.xlsx`,
       data: nichesXlsxBytes,
