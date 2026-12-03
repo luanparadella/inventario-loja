@@ -34,6 +34,7 @@ import {
   MapPin,
   Eye,
   X,
+  HelpCircle,
 } from 'lucide-react';
 import { db } from '@/lib/firebase';
 
@@ -91,6 +92,11 @@ function normalizeCode(val: string) {
   const cleaned = String(val || '').trim();
   const withoutZeros = cleaned.replace(/^0+/, '');
   return withoutZeros || (cleaned ? '0' : '');
+}
+
+function isUnassignedNiche(nicheName?: string) {
+  const clean = String(nicheName || '').trim().toLowerCase();
+  return clean === '' || clean === 'sem nicho';
 }
 
 function standardizeTo13Digits(rawCode: string, matchedProduct?: ExpectedProduct) {
@@ -239,7 +245,7 @@ export default function InventoryPage() {
               id: d.id,
               ean: String(data.ean || ''),
               scannedBy: String(data.scannedBy || ''),
-              nicheName: String(data.nicheName || 'Geral'),
+              nicheName: String(data.nicheName || ''),
               createdAtMs: Number(data.createdAtMs || 0),
             };
           })
@@ -515,7 +521,7 @@ export default function InventoryPage() {
     const standardizedCode = standardizeTo13Digits(code, matchedProduct);
 
     const baseTimeMs = Date.now();
-    const nicheLabel = (currentNiche || 'Geral').trim();
+    const nicheLabel = String(currentNiche || '').trim();
     const actor = (operatorName || 'Operador').trim();
 
     setSavingScan(true);
@@ -554,15 +560,16 @@ export default function InventoryPage() {
       const qtdLabel = parsedQty > 1 ? `${parsedQty}x ` : '';
       const paddedNote =
         standardizedCode !== code ? ` (padronizado: ${standardizedCode})` : '';
+      const nicheNote = nicheLabel ? `em ${nicheLabel}` : '(SEM NICHO definido)';
       setAlertMsg(
         existsInErp
           ? {
               type: 'success',
-              text: `Bipado ${qtdLabel}código ${code}${paddedNote} em ${nicheLabel}.`,
+              text: `Bipado ${qtdLabel}código ${code}${paddedNote} ${nicheNote}.`,
             }
           : {
               type: 'warning',
-              text: `${qtdLabel}código válido (${code}${paddedNote}) bipado, mas NÃO consta na planilha do ERP.`,
+              text: `${qtdLabel}código válido (${code}${paddedNote}) bipado ${nicheNote}, mas NÃO consta na planilha do ERP.`,
             }
       );
     } catch (err: unknown) {
@@ -614,7 +621,7 @@ export default function InventoryPage() {
   const handleDeleteCompletedNiche = async (nicheId: string, nicheName: string) => {
     const cleanNiche = nicheName.trim();
     const scansToDelete = scans.filter(
-      (s) => (s.nicheName || 'Geral').trim() === cleanNiche
+      (s) => (s.nicheName || '').trim() === cleanNiche
     );
 
     const ok = window.confirm(
@@ -718,6 +725,11 @@ export default function InventoryPage() {
   const progressPct =
     totalExpectedQty > 0 ? Math.min(100, (totalScannedQty / totalExpectedQty) * 100) : 0;
 
+  // Bipes avulsos sem nicho definido
+  const unassignedScans = useMemo(() => {
+    return scans.filter((s) => isUnassignedNiche(s.nicheName));
+  }, [scans]);
+
   const allOperators = useMemo(() => {
     const set = new Set<string>();
     scans.forEach((s) => {
@@ -747,7 +759,8 @@ export default function InventoryPage() {
   const scanCountByNiche = useMemo(() => {
     const map = new Map<string, number>();
     for (const s of scans) {
-      const key = (s.nicheName || 'Geral').trim();
+      const key = (s.nicheName || '').trim();
+      if (!key) continue;
       map.set(key, (map.get(key) || 0) + 1);
     }
     return map;
@@ -882,7 +895,7 @@ export default function InventoryPage() {
   const selectedNicheScans = useMemo(() => {
     if (!selectedNicheDetail) return [];
     const target = selectedNicheDetail.trim();
-    return scans.filter((s) => (s.nicheName || 'Geral').trim() === target);
+    return scans.filter((s) => (s.nicheName || '').trim() === target);
   }, [scans, selectedNicheDetail]);
 
   const tracedScans = useMemo(() => {
@@ -1170,7 +1183,9 @@ export default function InventoryPage() {
                     <div key={s.id} className="py-2.5 flex items-center justify-between text-sm">
                       <div className="space-x-3">
                         <span className="font-mono font-semibold text-emerald-400">{s.ean}</span>
-                        <span className="text-slate-400">• {s.nicheName}</span>
+                        <span className="text-slate-400">
+                          • {s.nicheName.trim() ? s.nicheName : 'Sem Nicho'}
+                        </span>
                         <span className="text-slate-500">({s.scannedBy})</span>
                       </div>
                       <button
@@ -1510,6 +1525,79 @@ export default function InventoryPage() {
               </div>
             </section>
 
+            {/* Lista avulsa: Códigos Bipados Sem Nicho */}
+            <section className="bg-slate-900 border border-slate-800 rounded-xl p-6 space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                <div className="flex items-center gap-2">
+                  <HelpCircle className="w-5 h-5 text-rose-400" />
+                  <div>
+                    <h3 className="text-lg font-semibold text-white">
+                      Códigos Bipados Sem Nicho ({unassignedScans.length})
+                    </h3>
+                    <p className="text-xs text-slate-400">
+                      Bipes registrados quando o campo de nicho estava vazio ou sem nome definido.
+                    </p>
+                  </div>
+                </div>
+
+                {unassignedScans.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => handleDownloadNicheTxt('sem-nicho', unassignedScans)}
+                    className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-white text-xs font-semibold transition self-start sm:self-auto"
+                  >
+                    <FileText className="w-4 h-4" />
+                    Baixar TXT (Sem Nicho)
+                  </button>
+                )}
+              </div>
+
+              <div className="max-h-72 overflow-y-auto overflow-x-auto">
+                <table className="w-full text-left border-collapse text-sm">
+                  <thead>
+                    <tr className="border-b border-slate-800 text-slate-400 text-xs">
+                      <th className="py-2 px-3">#</th>
+                      <th className="py-2 px-3">Código Bipado</th>
+                      <th className="py-2 px-3">Operador / Dupla</th>
+                      <th className="py-2 px-3 text-right">Data / Hora</th>
+                      <th className="py-2 px-3 text-right">Ação</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/60">
+                    {unassignedScans.map((s, idx) => (
+                      <tr key={s.id} className="hover:bg-slate-800/30">
+                        <td className="py-2 px-3 text-xs text-slate-500">{idx + 1}</td>
+                        <td className="py-2 px-3 font-mono font-semibold text-rose-400">
+                          {s.ean}
+                        </td>
+                        <td className="py-2 px-3 text-slate-300">{s.scannedBy}</td>
+                        <td className="py-2 px-3 text-right text-xs text-slate-400">
+                          {new Date(s.createdAtMs).toLocaleString('pt-BR')}
+                        </td>
+                        <td className="py-2 px-3 text-right">
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteSingleScan(s)}
+                            title="Excluir este bipe"
+                            className="p-1.5 rounded-lg text-slate-400 hover:text-rose-400 hover:bg-rose-950/50 transition"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                    {unassignedScans.length === 0 && (
+                      <tr>
+                        <td colSpan={5} className="py-6 text-center text-slate-500 text-sm">
+                          Nenhum código bipado sem nicho.
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+
             {/* Rastreador de Código por Nicho e Operador */}
             <section className="bg-slate-900 border border-slate-800 rounded-xl p-6 space-y-4">
               <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
@@ -1553,7 +1641,9 @@ export default function InventoryPage() {
                       {tracedScans.slice(0, 100).map((s) => (
                         <tr key={s.id} className="hover:bg-slate-800/30">
                           <td className="py-2 px-3 font-mono font-semibold text-amber-400">{s.ean}</td>
-                          <td className="py-2 px-3 text-white font-medium">{s.nicheName}</td>
+                          <td className="py-2 px-3 text-white font-medium">
+                            {s.nicheName.trim() ? s.nicheName : 'Sem Nicho'}
+                          </td>
                           <td className="py-2 px-3 text-slate-300">{s.scannedBy}</td>
                           <td className="py-2 px-3 text-right text-xs text-slate-400">
                             {new Date(s.createdAtMs).toLocaleString('pt-BR')}
