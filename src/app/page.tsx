@@ -32,6 +32,8 @@ import {
   ChevronRight,
   ClipboardCheck,
   MapPin,
+  Eye,
+  X,
 } from 'lucide-react';
 import { db } from '@/lib/firebase';
 
@@ -165,6 +167,9 @@ export default function InventoryPage() {
 
   // Rastreador de código por nicho
   const [traceCodeInput, setTraceCodeInput] = useState('');
+
+  // Detalhes dos códigos bipados de um nicho específico
+  const [selectedNicheDetail, setSelectedNicheDetail] = useState<string | null>(null);
 
   const scanInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -615,6 +620,10 @@ export default function InventoryPage() {
         setNicheCount(0);
       }
 
+      if (selectedNicheDetail?.trim() === cleanNiche) {
+        setSelectedNicheDetail(null);
+      }
+
       setAlertMsg({
         type: 'success',
         text: `Nicho "${cleanNiche}" e ${scansToDelete.length} código(s) bipado(s) removidos. Relatório atualizado.`,
@@ -819,7 +828,6 @@ export default function InventoryPage() {
     const iQuery = itemSearch.trim().toLowerCase();
 
     return consolidatedReport.filter((r) => {
-      // Quando um operador/dupla específico é filtrado, mostra apenas o que ele bipou
       if (selectedOperator !== 'TODOS' && r.scannedQty === 0) return false;
 
       if (selectedBrand !== 'TODAS' && r.marca !== selectedBrand) return false;
@@ -855,6 +863,13 @@ export default function InventoryPage() {
     return completedNiches.filter((n) => n.completedBy.trim() === selectedOperator);
   }, [completedNiches, selectedOperator]);
 
+  // Códigos bipados no nicho selecionado para inspeção detalhada
+  const selectedNicheScans = useMemo(() => {
+    if (!selectedNicheDetail) return [];
+    const target = selectedNicheDetail.trim();
+    return scans.filter((s) => (s.nicheName || 'Geral').trim() === target);
+  }, [scans, selectedNicheDetail]);
+
   // Rastreador de código por nicho/operador
   const tracedScans = useMemo(() => {
     const q = traceCodeInput.trim();
@@ -881,6 +896,19 @@ export default function InventoryPage() {
     const a = document.createElement('a');
     a.href = url;
     a.download = `codigos-bipados-${new Date().toISOString().slice(0, 10)}.txt`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleDownloadNicheTxt = (nicheName: string, nicheScans: ScanRecord[]) => {
+    const chronological = [...nicheScans].reverse();
+    const content = chronological.map((s) => s.ean).join('\n');
+    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    const safeName = nicheName.replace(/[^a-zA-Z0-9_-]/g, '_');
+    a.href = url;
+    a.download = `nicho-${safeName}-${new Date().toISOString().slice(0, 10)}.txt`;
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -1531,7 +1559,7 @@ export default function InventoryPage() {
                       {tracedScans.length === 0 && (
                         <tr>
                           <td colSpan={5} className="py-6 text-center text-slate-500 text-sm">
-                            Nenhuma bipagem encontrada para "{traceCodeInput}".
+                            Nenhuma bipagem encontrada para &quot;{traceCodeInput}&quot;.
                           </td>
                         </tr>
                       )}
@@ -1551,7 +1579,7 @@ export default function InventoryPage() {
                       Nichos Concluídos pela Equipe
                     </h3>
                     <p className="text-xs text-slate-400">
-                      Registro automático de quem fechou cada nicho, quantidades reais e data/hora.
+                      Clique em &quot;Ver códigos&quot; para inspecionar todos os itens bipados dentro de um nicho.
                     </p>
                   </div>
                 </div>
@@ -1578,7 +1606,7 @@ export default function InventoryPage() {
                       <th className="py-2.5 px-3 text-right">Contado Manual</th>
                       <th className="py-2.5 px-3 text-right">Diferença Atual</th>
                       <th className="py-2.5 px-3 text-right">Concluído em</th>
-                      <th className="py-2.5 px-3 text-right">Ação</th>
+                      <th className="py-2.5 px-3 text-right">Ações</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-800/70">
@@ -1586,10 +1614,26 @@ export default function InventoryPage() {
                       const currentNicheScans = scanCountByNiche.get(n.nicheName.trim()) || 0;
                       const currentDiff =
                         n.manualTarget !== null ? currentNicheScans - n.manualTarget : null;
+                      const isSelected = selectedNicheDetail?.trim() === n.nicheName.trim();
 
                       return (
-                        <tr key={n.id} className="hover:bg-slate-800/30">
-                          <td className="py-2 px-3 font-semibold text-white">{n.nicheName}</td>
+                        <tr
+                          key={n.id}
+                          className={`hover:bg-slate-800/30 ${
+                            isSelected ? 'bg-sky-950/30' : ''
+                          }`}
+                        >
+                          <td className="py-2 px-3 font-semibold text-white">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setSelectedNicheDetail(isSelected ? null : n.nicheName.trim())
+                              }
+                              className="hover:text-sky-400 underline-offset-2 hover:underline text-left"
+                            >
+                              {n.nicheName}
+                            </button>
+                          </td>
                           <td className="py-2 px-3 text-slate-300">{n.completedBy}</td>
                           <td className="py-2 px-3 text-right font-semibold text-emerald-400">
                             {currentNicheScans}{' '}
@@ -1619,14 +1663,31 @@ export default function InventoryPage() {
                             {new Date(n.completedAtMs).toLocaleString('pt-BR')}
                           </td>
                           <td className="py-2 px-3 text-right">
-                            <button
-                              type="button"
-                              onClick={() => handleDeleteCompletedNiche(n.id, n.nicheName)}
-                              title="Excluir nicho e seus códigos bipados"
-                              className="p-1.5 rounded-lg text-slate-400 hover:text-rose-400 hover:bg-rose-950/50 transition"
-                            >
-                              <Trash2 className="w-4 h-4" />
-                            </button>
+                            <div className="inline-flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setSelectedNicheDetail(isSelected ? null : n.nicheName.trim())
+                                }
+                                title="Ver códigos bipados neste nicho"
+                                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium transition ${
+                                  isSelected
+                                    ? 'bg-sky-600 text-white'
+                                    : 'bg-slate-800 text-sky-300 hover:bg-slate-700'
+                                }`}
+                              >
+                                <Eye className="w-3.5 h-3.5" />
+                                {isSelected ? 'Ocultar' : 'Ver códigos'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteCompletedNiche(n.id, n.nicheName)}
+                                title="Excluir nicho e seus códigos bipados"
+                                className="p-1.5 rounded-lg text-slate-400 hover:text-rose-400 hover:bg-rose-950/50 transition"
+                              >
+                                <Trash2 className="w-4 h-4" />
+                              </button>
+                            </div>
                           </td>
                         </tr>
                       );
@@ -1641,6 +1702,93 @@ export default function InventoryPage() {
                   </tbody>
                 </table>
               </div>
+
+              {/* Painel de detalhes dos códigos bipados no nicho selecionado */}
+              {selectedNicheDetail && (
+                <div className="mt-4 bg-slate-950 border border-sky-800/60 rounded-xl p-5 space-y-4">
+                  <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 border-b border-slate-800 pb-3">
+                    <div>
+                      <h4 className="text-base font-semibold text-white">
+                        Códigos Bipados no Nicho:{' '}
+                        <span className="text-sky-400">{selectedNicheDetail}</span>
+                      </h4>
+                      <p className="text-xs text-slate-400">
+                        Total encontrado neste nicho:{' '}
+                        <strong className="text-emerald-400">{selectedNicheScans.length}</strong>{' '}
+                        código(s)
+                      </p>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      {selectedNicheScans.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleDownloadNicheTxt(selectedNicheDetail, selectedNicheScans)
+                          }
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold transition"
+                        >
+                          <FileText className="w-3.5 h-3.5" />
+                          Baixar TXT do Nicho
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setSelectedNicheDetail(null)}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium transition"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                        Fechar
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="max-h-80 overflow-y-auto overflow-x-auto">
+                    <table className="w-full text-left border-collapse text-sm">
+                      <thead>
+                        <tr className="border-b border-slate-800 text-slate-400 text-xs">
+                          <th className="py-2 px-3">#</th>
+                          <th className="py-2 px-3">Código Bipado</th>
+                          <th className="py-2 px-3">Operador / Dupla</th>
+                          <th className="py-2 px-3 text-right">Data / Hora</th>
+                          <th className="py-2 px-3 text-right">Ação</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-800/60">
+                        {selectedNicheScans.map((s, idx) => (
+                          <tr key={s.id} className="hover:bg-slate-900/60">
+                            <td className="py-2 px-3 text-xs text-slate-500">{idx + 1}</td>
+                            <td className="py-2 px-3 font-mono font-semibold text-emerald-400">
+                              {s.ean}
+                            </td>
+                            <td className="py-2 px-3 text-slate-300">{s.scannedBy}</td>
+                            <td className="py-2 px-3 text-right text-xs text-slate-400">
+                              {new Date(s.createdAtMs).toLocaleString('pt-BR')}
+                            </td>
+                            <td className="py-2 px-3 text-right">
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteSingleScan(s)}
+                                title="Excluir este bipe"
+                                className="p-1.5 rounded-lg text-slate-400 hover:text-rose-400 hover:bg-rose-950/50 transition"
+                              >
+                                <Trash2 className="w-4 h-4" />
+                              </button>
+                            </td>
+                          </tr>
+                        ))}
+                        {selectedNicheScans.length === 0 && (
+                          <tr>
+                            <td colSpan={5} className="py-6 text-center text-slate-500 text-sm">
+                              Nenhum código bipado encontrado neste nicho.
+                            </td>
+                          </tr>
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
             </section>
           </div>
         )}
