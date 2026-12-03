@@ -73,6 +73,7 @@ interface CompletedNicheRecord {
 const SESSION_ID = 'sessao-ativa-loja';
 const CHUNK_SIZE = 75;
 const BATCH_LIMIT = 3;
+const MAX_BATCH_SCAN_QTY = 5000;
 
 function normalizeHeader(h: string) {
   return String(h || '')
@@ -133,6 +134,7 @@ export default function InventoryPage() {
   const [scans, setScans] = useState<ScanRecord[]>([]);
   const [completedNiches, setCompletedNiches] = useState<CompletedNicheRecord[]>([]);
   const [uploading, setUploading] = useState(false);
+  const [savingScan, setSavingScan] = useState(false);
   const [uploadProgress, setUploadProgress] = useState('');
   const [mappedInfo, setMappedInfo] = useState('');
 
@@ -143,6 +145,7 @@ export default function InventoryPage() {
   const [nicheCount, setNicheCount] = useState(0);
 
   const [eanInput, setEanInput] = useState('');
+  const [scanQtyInput, setScanQtyInput] = useState('1');
   const [alertMsg, setAlertMsg] = useState<{
     type: 'error' | 'warning' | 'success';
     text: string;
@@ -275,7 +278,6 @@ export default function InventoryPage() {
     }
   }, [step, nicheCount]);
 
-  // Reseta para página 1 sempre que os filtros mudarem
   useEffect(() => {
     setCurrentPage(1);
   }, [brandSearch, selectedBrand, itemSearch, statusFilter, pageSize]);
@@ -454,8 +456,20 @@ export default function InventoryPage() {
 
   const handleScanSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (savingScan) return;
+
     const code = eanInput.trim();
     if (!code) return;
+
+    const parsedQty = parseInt(scanQtyInput.trim(), 10);
+    if (!Number.isFinite(parsedQty) || parsedQty < 1 || parsedQty > MAX_BATCH_SCAN_QTY) {
+      playTone('error');
+      setAlertMsg({
+        type: 'error',
+        text: `Quantidade inválida! Informe um número inteiro entre 1 e ${MAX_BATCH_SCAN_QTY}.`,
+      });
+      return;
+    }
 
     if (!/^\d{1,13}$/.test(code)) {
       playTone('error');
@@ -475,30 +489,53 @@ export default function InventoryPage() {
         normalizeCode(p.codigoInterno) === normalizedCode
     );
 
-    const createdAtMs = Date.now();
+    const baseTimeMs = Date.now();
     const nicheLabel = (currentNiche || 'Geral').trim();
+    const actor = (operatorName || 'Operador').trim();
 
+    setSavingScan(true);
     try {
-      await addDoc(collection(db, 'inventory_scans'), {
-        sessionId: SESSION_ID,
-        ean: code,
-        scannedBy: (operatorName || 'Operador').trim(),
-        nicheName: nicheLabel,
-        createdAtMs,
-        createdAt: serverTimestamp(),
-      });
+      if (parsedQty === 1) {
+        await addDoc(collection(db, 'inventory_scans'), {
+          sessionId: SESSION_ID,
+          ean: code,
+          scannedBy: actor,
+          nicheName: nicheLabel,
+          createdAtMs: baseTimeMs,
+          createdAt: serverTimestamp(),
+        });
+      } else {
+        for (let i = 0; i < parsedQty; i += 400) {
+          const batch = writeBatch(db);
+          const end = Math.min(parsedQty, i + 400);
+          for (let j = i; j < end; j++) {
+            const refDoc = doc(collection(db, 'inventory_scans'));
+            batch.set(refDoc, {
+              sessionId: SESSION_ID,
+              ean: code,
+              scannedBy: actor,
+              nicheName: nicheLabel,
+              createdAtMs: baseTimeMs + j,
+              createdAt: serverTimestamp(),
+            });
+          }
+          await batch.commit();
+        }
+      }
 
-      setNicheCount((c) => c + 1);
+      setNicheCount((c) => c + parsedQty);
       playTone('ok');
+
+      const qtdLabel = parsedQty > 1 ? `${parsedQty}x ` : '';
       setAlertMsg(
         existsInErp
           ? {
               type: 'success',
-              text: `Bipado código ${code} (ref. ${normalizedCode}) em ${nicheLabel}.`,
+              text: `Bipado ${qtdLabel}código ${code} (ref. ${normalizedCode}) em ${nicheLabel}.`,
             }
           : {
               type: 'warning',
-              text: `Código válido (${code} / ref. ${normalizedCode}) bipado, mas NÃO consta na planilha do ERP.`,
+              text: `${qtdLabel}código válido (${code} / ref. ${normalizedCode}) bipado, mas NÃO consta na planilha do ERP.`,
             }
       );
     } catch (err: unknown) {
@@ -509,10 +546,12 @@ export default function InventoryPage() {
         type: 'error',
         text: `Não foi possível salvar no Firestore: ${msg}`,
       });
+    } finally {
+      setSavingScan(false);
+      setEanInput('');
+      setScanQtyInput('1');
+      scanInputRef.current?.focus();
     }
-
-    setEanInput('');
-    scanInputRef.current?.focus();
   };
 
   const handleDeleteLastScan = async () => {
@@ -986,27 +1025,48 @@ export default function InventoryPage() {
                 </div>
 
                 <form onSubmit={handleScanSubmit} className="space-y-3">
-                  <label className="block text-sm font-medium text-slate-300">
-                    Bipar ou digitar código EAN-13 / Código Interno
-                  </label>
-                  <div className="flex gap-2">
-                    <div className="relative flex-1">
-                      <Barcode className="w-5 h-5 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                  <div className="flex items-end gap-2">
+                    <div className="flex-1 space-y-1.5">
+                      <label className="block text-sm font-medium text-slate-300">
+                        Bipar ou digitar código EAN-13 / Código Interno
+                      </label>
+                      <div className="relative">
+                        <Barcode className="w-5 h-5 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                        <input
+                          ref={scanInputRef}
+                          type="text"
+                          value={eanInput}
+                          onChange={(e) => setEanInput(e.target.value)}
+                          placeholder="Ex: 7891234567890 ou 1671216"
+                          autoFocus
+                          disabled={savingScan}
+                          className="w-full pl-11 pr-4 py-3 bg-slate-950 border border-slate-700 focus:border-emerald-500 rounded-xl text-white text-lg tracking-wider outline-none"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="w-24 sm:w-28 space-y-1.5">
+                      <label htmlFor="scan-qty-input" className="block text-sm font-medium text-slate-300">
+                        Qtd.
+                      </label>
                       <input
-                        ref={scanInputRef}
-                        type="text"
-                        value={eanInput}
-                        onChange={(e) => setEanInput(e.target.value)}
-                        placeholder="Ex: 7891234567890 ou 1671216"
-                        autoFocus
-                        className="w-full pl-11 pr-4 py-3 bg-slate-950 border border-slate-700 focus:border-emerald-500 rounded-xl text-white text-lg tracking-wider outline-none"
+                        id="scan-qty-input"
+                        type="number"
+                        min={1}
+                        max={MAX_BATCH_SCAN_QTY}
+                        value={scanQtyInput}
+                        onChange={(e) => setScanQtyInput(e.target.value)}
+                        disabled={savingScan}
+                        className="w-full px-3 py-3 bg-slate-950 border border-slate-700 focus:border-emerald-500 rounded-xl text-white text-lg text-center font-semibold outline-none"
                       />
                     </div>
+
                     <button
                       type="submit"
-                      className="px-6 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-semibold transition"
+                      disabled={savingScan}
+                      className="px-6 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-semibold transition shrink-0"
                     >
-                      Registrar
+                      {savingScan ? 'Salvando...' : 'Registrar'}
                     </button>
                   </div>
                 </form>
@@ -1169,7 +1229,6 @@ export default function InventoryPage() {
                 </div>
               </div>
 
-              {/* Filtros com busca de marca, seleção de marca, busca de código/referência e status */}
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
                 <div className="relative">
                   <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
@@ -1226,7 +1285,6 @@ export default function InventoryPage() {
                 </select>
               </div>
 
-              {/* Barra superior de paginação */}
               <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-slate-400 border-y border-slate-800 py-3">
                 <div className="flex items-center gap-2">
                   <span>Exibir</span>
@@ -1319,7 +1377,6 @@ export default function InventoryPage() {
                 </table>
               </div>
 
-              {/* Barra inferior de paginação */}
               <div className="flex items-center justify-between text-xs text-slate-400 pt-2">
                 <span>
                   Mostrando {paginatedReport.length} de {filteredReport.length} itens
@@ -1347,7 +1404,6 @@ export default function InventoryPage() {
               </div>
             </section>
 
-            {/* Histórico de Nichos Concluídos */}
             <section className="bg-slate-900 border border-slate-800 rounded-xl p-6 space-y-4">
               <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
                 <div className="flex items-center gap-2">
